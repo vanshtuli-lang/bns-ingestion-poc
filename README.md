@@ -1,45 +1,43 @@
-Overview
-========
+# bns-ingestion-poc
 
-Welcome to Astronomer! This project was generated after you ran 'astro dev init' using the Astronomer CLI. This readme describes the contents of the project, as well as how to run Apache Airflow on your local machine.
+Demo Astro project: config-driven ingestion from **Azure Blob Storage / ADLS Gen2** into **Databricks**, built with [Blueprint](https://github.com/astronomer/blueprint).
 
-Project Contents
-================
+## How it works
 
-Your Astro project contains the following files and folders:
+```
+dags/
+  blueprints.py              # the reusable template (Python, written once)
+  loader.py                  # builds one DAG per *.dag.yaml
+  ingestion/
+    bns_transactions_ingest.dag.yaml
+    bns_customers_ingest.dag.yaml
+    bns_reference_data_ingest.dag.yaml   # two feeds in one DAG, run in parallel
+```
 
-- dags: This folder contains the Python files for your Airflow DAGs. By default, this directory includes one example DAG:
-    - `example_astronauts`: This DAG shows a simple ETL pipeline example that queries the list of astronauts currently in space from the Open Notify API and prints a statement for each astronaut. The DAG uses the TaskFlow API to define tasks in Python, and dynamic task mapping to dynamically print a statement for each astronaut. For more on how this DAG works, see our [Getting started tutorial](https://www.astronomer.io/docs/learn/get-started-with-airflow).
-- Dockerfile: This file contains a versioned Astro Runtime Docker image that provides a differentiated Airflow experience. If you want to execute other commands or overrides at runtime, specify them here.
-- include: This folder contains any additional files that you want to include as part of your project. It is empty by default.
-- packages.txt: Install OS-level packages needed for your project by adding them to this file. It is empty by default.
-- requirements.txt: Install Python packages needed for your project by adding them to this file. It is empty by default.
-- plugins: Add custom or community plugins for your project to this file. It is empty by default.
-- airflow_settings.yaml: Use this local-only file to specify Airflow Connections, Variables, and Pools instead of entering them in the Airflow UI as you develop DAGs in this project.
+Each step uses the `blob_to_databricks` blueprint, which renders this task group:
 
-Deploy Your Project Locally
-===========================
+1. `wait_for_file`: `WasbPrefixSensor` waits for files in `<container>/<source_folder>/`.
+2. `create_table_if_missing`: `DatabricksSqlOperator` runs `CREATE TABLE IF NOT EXISTS`.
+3. `copy_into_databricks`: `DatabricksCopyIntoOperator` runs `COPY INTO` from `abfss://...` for files matching `file_pattern`. `COPY INTO` is idempotent.
+4. *(optional)* `delete_source_files`: `WasbDeleteBlobOperator` runs when `delete_source_after_load: true`.
 
-Start Airflow on your local machine by running 'astro dev start'.
+**To add a new feed or DAG**, copy a `*.dag.yaml` and change the `dag_id`, `source_folder`, `file_pattern`, `file_format` and `target_table` fields. You don't need to change any Python. Every value a DAG uses is written directly in its YAML file.
 
-This command will spin up five Docker containers on your machine, each for a different Airflow component:
+## Connections (assumed)
 
-- Postgres: Airflow's Metadata Database
-- Scheduler: The Airflow component responsible for monitoring and triggering tasks
-- DAG Processor: The Airflow component responsible for parsing DAGs
-- API Server: The Airflow component responsible for serving the Airflow UI and API
-- Triggerer: The Airflow component responsible for triggering deferred tasks
+| Conn ID | Type | Notes |
+|---|---|---|
+| `azure_blob_default` | Azure Blob Storage (`wasb`) | Service principal or account key for the storage account |
+| `databricks_default` | Databricks | Workspace host + PAT/SP token. The SQL warehouse `http_path` is set in each DAG YAML |
 
-When all five containers are ready the command will open the browser to the Airflow UI at http://localhost:8080/. You should also be able to access your Postgres Database at 'localhost:5432/postgres' with username 'postgres' and password 'postgres'.
+Databricks must be able to read the `abfss://` location, either through a Unity Catalog external location or a storage credential.
 
-Note: If you already have either of the above ports allocated, you can either [stop your existing Docker containers or change the port](https://www.astronomer.io/docs/astro/cli/troubleshoot-locally#ports-are-not-available-for-my-local-airflow-webserver).
+## Validate
 
-Deploy Your Project to Astronomer
-=================================
+```bash
+cd dags && blueprint lint
+```
 
-If you have an Astronomer account, pushing code to a Deployment on Astronomer is simple. For deploying instructions, refer to Astronomer documentation: https://www.astronomer.io/docs/astro/deploy-code/
-
-Contact
-=======
-
-The Astronomer CLI is maintained with love by the Astronomer team. To report a bug or suggest a change, reach out to our support.
+```bash
+astro dev pytest
+```

@@ -1,0 +1,30 @@
+dag_id: bns_reference_data_ingest
+description: Reference data feeds (FX rates + branch list) loaded in parallel
+schedule: "@daily"
+tags: [reference-data]
+
+# Two independent steps -> two parallel task groups in one DAG.
+steps:
+  fx_rates:
+    blueprint: blob_to_databricks
+    storage_account: bnspocstorage
+    container: landing
+    wasb_conn_id: azure_blob_default
+    source_folder: "reference/fx_rates/{{ context.ds }}"
+    file_pattern: "fx_rates_*.csv"
+    file_format: CSV
+    databricks_conn_id: databricks_default
+    http_path: /sql/1.0/warehouses/REPLACE_ME
+    target_table: bns_poc.bronze.fx_rates
+
+  branches:
+    blueprint: blob_to_databricks
+    storage_account: bnspocstorage
+    container: landing
+    wasb_conn_id: azure_blob_default
+    source_folder: "reference/branches/{{ context.ds }}"
+    file_pattern: "branches_*.parquet"
+    file_format: PARQUET
+    databricks_conn_id: databricks_default
+    http_path: /sql/1.0/warehouses/REPLACE_ME
+    target_table: bns_poc.bronze.branches
