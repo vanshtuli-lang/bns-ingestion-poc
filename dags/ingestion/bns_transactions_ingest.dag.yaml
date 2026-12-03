@@ -1,0 +1,17 @@
+dag_id: bns_transactions_ingest
+description: Daily card transactions file -> Databricks bronze
+schedule: "@daily"
+tags: [transactions]
+
+steps:
+  transactions:
+    blueprint: blob_to_databricks
+    storage_account: bnspocstorage
+    container: landing
+    wasb_conn_id: azure_blob_default
+    source_folder: "transactions/{{ context.ds }}"
+    file_pattern: "transactions_*.csv"
+    file_format: CSV
+    databricks_conn_id: databricks_default
+    http_path: /sql/1.0/warehouses/REPLACE_ME
+    target_table: bns_poc.bronze.transactions
