@@ -63,6 +63,10 @@ az storage blob upload-batch -d landing/bns_feed -s include/sample_feed --patter
 az storage blob upload -c landing -n bns_feed/bns_feed.ctl -f include/sample_feed/bns_feed.ctl --account-name <acct> --overwrite
 ```
 
+### Lineage in Astro Observe
+
+**Observe > Assets > Open Lineage** shows one graph across both DAGs: Azure blob file ➜ Volume file ➜ `bronze.*` ➜ `silver.*` ➜ `gold.province_summary`.
+
 ### Failure + recovery demo
 
 With the `demo_failures` param on (default), two `databricks_tour` tasks fail once and recover on retry:
