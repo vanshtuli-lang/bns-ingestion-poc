@@ -1,0 +1,11 @@
+customer_id,first_name,last_name,email,province,segment,customer_since
+C1001,Olivia,Tremblay,olivia.tremblay@example.com,ON,RETAIL,2015-04-13
+C1002,Liam,Smith,liam.smith@example.com,QC,RETAIL,2017-09-30
+C1003,Emma,Roy,emma.roy@example.com,BC,RETAIL,2016-07-25
+C1004,  Noah ,Gagnon,noah.gagnon@example.com,ab,RETAIL,2022-08-03
+C1005,Ava,Wong,ava.wong@example.com,NS,WEALTH,2015-12-23
+C1006,Ethan,Patel,ethan.patel@example.com,MB,WEALTH,2019-09-25
+C1007,Sophia,MacDonald,sophia.macdonald@example.com,ON,RETAIL,2015-05-03
+C1008,Lucas,Singh,lucas.singh@example.com,QC,RETAIL,2017-06-14
+C1009,Mia,Lee,mia.lee@example.com,BC,RETAIL,2020-08-31
+C1010,Aarav,Martin,aarav.martin@example.com,AB,WEALTH,2015-04-19

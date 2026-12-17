@@ -1,86 +1,129 @@
 """
-Databricks Tour: three ways Airflow works with Databricks and Spark.
+Databricks Tour: Airflow orchestrating Spark notebooks in Databricks.
 
-1. Write data into a Databricks table with SQL (DatabricksSqlOperator).
-2. Run an existing Databricks Job and wait for it (DatabricksRunNowOperator).
-3. Write PySpark code directly in an Airflow task (@task.pyspark).
+Starts automatically when blob_control_file_tour updates the BNS_BRONZE Asset.
 
-Assumes an Airflow Connection called "databricks_default" (workspace URL + token).
-Replace the REPLACE_ME values below with your own warehouse and job.
+    bronze_to_silver     notebook: clean + type the raw data       -> DEFERRED
+    silver_to_gold       notebook: business aggregates              -> DURABLE EXECUTION
+    refresh_table_stats  Python: per-table work that resumes        -> TASK STATE STORE
+
+With demo_failures on (the default), two tasks fail once on purpose and recover:
+    silver_to_gold       crashes right after submitting  -> retry RECONNECTS to the same Databricks run
+    refresh_table_stats  crashes after 2 of 4 tables     -> retry RESUMES at table 3
+
+Each Databricks task has a "See Databricks Job Run" button that links to the run.
+Notebook code lives in include/databricks/notebooks/.
 """
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
-from airflow.providers.databricks.operators.databricks import DatabricksRunNowOperator
-from airflow.providers.databricks.operators.databricks_sql import DatabricksSqlOperator
-from airflow.sdk import dag, task
+from airflow.providers.databricks.hooks.databricks_sql import DatabricksSqlHook
+from airflow.providers.databricks.operators.databricks import DatabricksSubmitRunOperator
+from airflow.sdk import Asset, Param, dag, task
 
-DATABRICKS_CONN_ID = "databricks_default"  # Credentials live in the Airflow Connection, not in code.
-SQL_WAREHOUSE_HTTP_PATH = "/sql/1.0/warehouses/REPLACE_ME"  # Databricks > SQL Warehouses > Connection details
-DATABRICKS_JOB_ID = 123456789  # Databricks > Jobs & Pipelines > your job > Job ID
+DATABRICKS_CONN_ID = "databricks_default"
+SQL_WAREHOUSE_HTTP_PATH = "/sql/1.0/warehouses/13c248d9d4162df1"
+NOTEBOOK_DIR = "/Workspace/Users/vanshtuli17@gmail.com"  # where you imported the notebooks
+
+BNS_BRONZE = Asset("bns_bronze")  # same name as in blob_control_file_tour = same Asset
+
+
+class CrashAfterSubmitOperator(DatabricksSubmitRunOperator):
+    """DEMO ONLY: on try 1, "crash" right after the Databricks run was submitted.
+
+    The Databricks run keeps going. The retry finds the saved run ID and either
+    reconnects to it (still running) or picks up its result (already finished).
+    It never submits a second run. A real worker crash follows the same path.
+    """
+
+    def poll_until_complete(self, external_id, context):
+        if context["params"]["demo_failures"] and context["ti"].try_number == 1:
+            raise RuntimeError(f"Simulated worker crash. Databricks run {external_id} is still running.")
+        return super().poll_until_complete(external_id, context)
 
 
 @dag(
-    schedule="@daily",
+    schedule=[BNS_BRONZE],  # FEATURE (Asset scheduling): runs when new bronze data lands
     start_date=datetime(2026, 12, 1),
     catchup=False,
-    default_args={"retries": 2},
-    tags=["demo", "getting-started", "databricks"],
+    params={
+        "demo_failures": Param(True, type="boolean", description="silver_to_gold and refresh_table_stats fail once on purpose, then recover."),
+    },
+    # FEATURE (Retries): every task retries twice, waiting 30s, then 60s (exponential backoff).
+    default_args={"retries": 2, "retry_delay": timedelta(seconds=30), "retry_exponential_backoff": 2.0},
+    tags=["demo", "databricks", "spark"],
 )
 def databricks_tour():
 
-    # 1) ADD DATA TO DATABRICKS
-    # Runs SQL on a Databricks SQL Warehouse. You can pass a list of statements;
-    # they run in order. {{ ds }} is replaced with the run's date (e.g. 2026-12-03).
-    add_data = DatabricksSqlOperator(
-        task_id="add_data_to_databricks",
+    # 1) BRONZE -> SILVER
+    # DatabricksSubmitRunOperator runs a notebook as a one-off Databricks run.
+    # No cluster settings = serverless compute (all Free Edition has).
+    #
+    # FEATURE (Deferrable): after submitting, the task hands the waiting to the
+    # triggerer and shows as "deferred" (purple). The Spark job can run for an
+    # hour and use zero Airflow worker time.
+    bronze_to_silver = DatabricksSubmitRunOperator(
+        task_id="bronze_to_silver",
         databricks_conn_id=DATABRICKS_CONN_ID,
-        http_path=SQL_WAREHOUSE_HTTP_PATH,
-        sql=[
-            "CREATE TABLE IF NOT EXISTS bns_poc.bronze.airflow_demo (run_date DATE, branch STRING, deposits DOUBLE)",
-            # Delete-then-insert: re-running the same day replaces its rows instead of duplicating them.
-            "DELETE FROM bns_poc.bronze.airflow_demo WHERE run_date = '{{ ds }}'",
-            """INSERT INTO bns_poc.bronze.airflow_demo VALUES
-                ('{{ ds }}', 'Toronto', 1500.00),
-                ('{{ ds }}', 'Halifax', 820.50),
-                ('{{ ds }}', 'Vancouver', 1210.25)""",
+        run_name="airflow_bronze_to_silver",
+        tasks=[
+            {
+                "task_key": "bronze_to_silver",
+                "notebook_task": {"notebook_path": f"{NOTEBOOK_DIR}/01_bronze_to_silver", "source": "WORKSPACE"},
+            }
         ],
-    )
-
-    # 2) RUN A DATABRICKS JOB
-    # Triggers a Job that already exists in Databricks (notebooks, Python, dbt...),
-    # then waits for it to finish. If the job fails, this task fails too, and
-    # Airflow's retries kick in. The task has a link straight to the run in Databricks.
-    run_job = DatabricksRunNowOperator(
-        task_id="run_databricks_job",
-        databricks_conn_id=DATABRICKS_CONN_ID,
-        job_id=DATABRICKS_JOB_ID,
-        job_parameters={"run_date": "{{ ds }}", "table": "bns_poc.bronze.airflow_demo"},  # Values your job can read.
-        # Waiting is handed to Airflow's lightweight triggerer, so a long job
-        # doesn't tie up a worker while it runs.
         deferrable=True,
+        wait_for_termination=True,  # needed for deferrable to actually wait
     )
 
-    # 3) PYSPARK, NATIVELY IN AIRFLOW
-    # @task.pyspark hands your function a ready-to-use Spark session. You write
-    # normal PySpark; Airflow takes care of starting and stopping Spark.
-    # With no conn_id, Spark runs locally on the Airflow worker, which is great for small data.
-    # For big data, point conn_id at a Spark cluster or use Databricks (step 2).
-    @task.pyspark
-    def summarize_with_pyspark(spark, sc):
-        df = spark.createDataFrame(
-            [("Toronto", 1500.00), ("Halifax", 820.50), ("Vancouver", 1210.25), ("Toronto", 300.00)],
-            ["branch", "deposits"],
-        )
-        summary = df.groupBy("branch").sum("deposits").withColumnRenamed("sum(deposits)", "total")
-        summary.show()  # Prints a table in the task logs.
+    # 2) SILVER -> GOLD
+    # FEATURE (Durable execution): right after submitting, the operator saves the
+    # Databricks run ID in the task state store. If the task dies mid-run, the
+    # retry RECONNECTS to the same Databricks run instead of starting a duplicate.
+    # With demo_failures on, try 1 crashes on purpose right after submitting.
+    # Check: try 2's log says "Reconnecting to existing job" (or "Job already
+    # completed successfully"), and Databricks > Jobs & Pipelines > Job runs
+    # shows only ONE silver_to_gold run.
+    silver_to_gold = CrashAfterSubmitOperator(
+        task_id="silver_to_gold",
+        databricks_conn_id=DATABRICKS_CONN_ID,
+        run_name="airflow_silver_to_gold",
+        tasks=[
+            {
+                "task_key": "silver_to_gold",
+                "notebook_task": {"notebook_path": f"{NOTEBOOK_DIR}/02_silver_to_gold", "source": "WORKSPACE"},
+            }
+        ],
+        durable=True,  # the default, written out for the demo (needs deferrable=False, the default)
+    )
 
-        # Return plain Python data (not a DataFrame) so Airflow can pass it on.
-        return {row["branch"]: row["total"] for row in summary.collect()}
+    # 3) REFRESH TABLE STATISTICS
+    # FEATURE (Task state store): a small key/value store that belongs to this
+    # task and survives retries. We save a checkpoint after each table. With
+    # demo_failures on, try 1 crashes after 2 tables, and try 2 skips straight
+    # to table 3 instead of starting over.
+    @task
+    def refresh_table_stats(**context):
+        tables = ["silver.customers", "silver.accounts", "silver.transactions", "gold.province_summary"]
+        state = context["task_state_store"]
+        done = state.get("done", default=[])
+        print(f"Already done on an earlier try: {done}")
 
-    # Load data, THEN run the job that processes it. PySpark runs in parallel.
-    add_data >> run_job
-    summarize_with_pyspark()
+        hook = DatabricksSqlHook(databricks_conn_id=DATABRICKS_CONN_ID, http_path=SQL_WAREHOUSE_HTTP_PATH)
+        for table in tables:
+            if table in done:
+                continue
+            hook.run(f"ANALYZE TABLE bns_poc.{table} COMPUTE STATISTICS")
+            done.append(table)
+            state.set("done", done)  # checkpoint
+            print(f"Finished {table}")
+
+            if context["params"]["demo_failures"] and context["ti"].try_number == 1 and len(done) == 2:
+                raise RuntimeError("Simulated crash after 2 tables. The retry resumes from table 3.")
+
+        state.delete("done")  # all finished: the next run starts fresh
+
+    bronze_to_silver >> silver_to_gold >> refresh_table_stats()
 
 
 databricks_tour()

@@ -1,124 +1,134 @@
 """
-Blob Control File Tour: wait for files in Azure Blob Storage, the safe way.
+Blob Control File Tour: wait for a control file, then load every file into Databricks.
 
-The problem: an upstream system drops several CSV files into a folder, one at a
-time. If we start processing as soon as the FIRST file appears, we might miss
-files that haven't arrived yet, or read a file that is only half written.
+An upstream system drops CSV files into a blob folder, then writes a control
+file LAST to say "all files are here". We wait for that control file, then load
+every CSV in the folder into its own Databricks bronze table.
 
-The solution: the upstream system writes one extra, empty "control file"
-(here: _READY) only AFTER all data files are complete. We wait for that
-control file, and only then process the CSV files sitting next to it.
+    landing/bns_feed/customers.csv
+    landing/bns_feed/accounts.csv
+    landing/bns_feed/transactions.csv
+    landing/bns_feed/bns_feed.ctl      <-- control file: "go!"
 
-    landing/daily_feed/2026-12-03/accounts.csv
-    landing/daily_feed/2026-12-03/transactions.csv
-    landing/daily_feed/2026-12-03/_READY        <-- "all files are here, go!"
+Steps:
+    wait_for_control_file   deferrable sensor, waits for bns_feed.ctl
+    list_csv_files          find every CSV in the folder (we don't know how many)
+    upload_to_volume  (xN)  copy each file into a Databricks Volume (one task per file)
+    load_bronze_table (xN)  create/replace bronze.<file name> from that file
+    consume_control_file    delete the control file, so the next drop triggers a new load,
+                            and update the BNS_BRONZE Asset, which starts databricks_tour
 
-This file also contains a second, tiny DAG that shows off Assets: it runs
-automatically whenever the first DAG finishes processing a batch.
+Trigger this DAG manually (no schedule). It waits for the control file, then loads.
 
-Assumes an Airflow Connection called "azure_blob_default" to the storage account.
+Why upload to a Volume? Databricks Free Edition can't read your Azure storage
+directly, so Airflow copies the files into Databricks.
 """
 
 from datetime import datetime
 
+from airflow.providers.databricks.operators.databricks_sql import DatabricksSqlOperator
 from airflow.providers.microsoft.azure.hooks.wasb import WasbHook
+from airflow.providers.microsoft.azure.operators.wasb_delete_blob import WasbDeleteBlobOperator
 from airflow.providers.microsoft.azure.sensors.wasb import WasbBlobSensor
-from airflow.sdk import Asset, dag, task
+from airflow.sdk import Asset, Connection, dag, task
 
-WASB_CONN_ID = "azure_blob_default"  # Credentials live in the Airflow Connection, not in code.
+WASB_CONN_ID = "azure_blob_default"  # Credentials live in Airflow Connections, not in code.
+DATABRICKS_CONN_ID = "databricks_default"
+SQL_WAREHOUSE_HTTP_PATH = "/sql/1.0/warehouses/13c248d9d4162df1"  # Databricks > SQL Warehouses > Connection details
+
 CONTAINER = "landing"
+FOLDER = "bns_feed"
+CONTROL_FILE = f"{FOLDER}/bns_feed.ctl"
+VOLUME_PATH = "/Volumes/bns_poc/landing/raw_files"  # created by include/databricks/setup.sql
 
-# FEATURE (Assets): an Asset is a named piece of data that Airflow keeps track of.
-# Tasks can say "I update this Asset", and other DAGs can say "run me when it's updated".
-# Every update shows up in the "Assets" page of the UI, with its history.
-DAILY_FEED = Asset("bns_daily_feed")
+# FEATURE (Assets): a named piece of data. When it's updated, any DAG scheduled
+# on it (databricks_tour) starts automatically.
+BNS_BRONZE = Asset("bns_bronze")
 
 
 @dag(
-    schedule="@daily",
+    schedule=None,  # manual trigger only: click "Trigger" in the UI
+    max_active_runs=1,  # one load at a time
     start_date=datetime(2026, 12, 1),
     catchup=False,
-    tags=["demo", "getting-started", "azure"],
+    default_args={"retries": 2},  # FEATURE (Retries): every task retries twice on failure
+    tags=["demo", "azure", "databricks"],
 )
 def blob_control_file_tour():
 
-    # FEATURE (Sensors): a sensor is a task that WAITS for something to be true,
-    # here "this exact blob exists". {{ ds }} is filled in with the run's date
-    # (e.g. 2026-12-03), so every day we look in that day's folder.
+    # FEATURE (Sensors + Deferrable): waits for the control file. While waiting,
+    # the task frees its worker and the cheap "triggerer" checks every minute.
+    # It shows as "deferred" (purple) in the UI.
     wait_for_control_file = WasbBlobSensor(
         task_id="wait_for_control_file",
         wasb_conn_id=WASB_CONN_ID,
         container_name=CONTAINER,
-        blob_name="daily_feed/{{ ds }}/_READY",
-        poke_interval=300,  # Check every 5 minutes...
-        timeout=60 * 60 * 6,  # ...give up after 6 hours (then the task fails).
-        # FEATURE (Deferrable): while waiting, the task gives up its worker slot and
-        # hands the waiting to Airflow's lightweight "triggerer". Hours of waiting
-        # cost almost nothing. The task shows as "deferred" (purple) in the UI.
+        blob_name=CONTROL_FILE,
         deferrable=True,
-        # Tip: to wait for ANY file in a folder instead of one exact file,
-        # use WasbPrefixSensor(prefix="daily_feed/{{ ds }}/").
+        poke_interval=60,
+        timeout=60 * 60 * 6,  # give up (task fails) if no control file within 6 hours
     )
 
-    # The control file has arrived, so the batch is complete. Now find the
-    # data files, keeping ONLY the type we care about (.csv). The control file
-    # and anything else in the folder are ignored.
     @task
-    def list_csv_files(ds):
-        hook = WasbHook(wasb_conn_id=WASB_CONN_ID)  # Hooks: ready-made clients for external systems.
-        files = hook.get_blobs_list_recursive(
-            container_name=CONTAINER,
-            prefix=f"daily_feed/{ds}/",
-            endswith=".csv",
-        )
-        print(f"Found {len(files)} CSV files: {files}")
+    def list_csv_files():
+        hook = WasbHook(wasb_conn_id=WASB_CONN_ID)  # Hooks: ready-made clients for external systems
+        files = hook.get_blobs_list_recursive(container_name=CONTAINER, prefix=f"{FOLDER}/", endswith=".csv")
+        print(f"Found {len(files)} files: {files}")
         return files
 
-    # One task per file, all running in parallel (dynamic task mapping).
-    @task
-    def process_file(blob_name):
-        print(f"Processing {blob_name} ...")
-        # Real pipelines would load the file here, e.g. into Databricks.
-        return blob_name
+    # FEATURE (Dynamic task mapping): .expand() below creates one copy of this
+    # task per file, at run time. 3 files today, 30 tomorrow, same code.
+    # (There's no ready-made "blob -> Databricks Volume" operator, so this is a
+    # small Python task using the Azure hook + the Databricks SDK.)
+    @task(map_index_template="{{ blob_name }}")
+    def upload_to_volume(blob_name):
+        import io
 
-    # FEATURE (Assets): outlets=[DAILY_FEED] tells Airflow "when this task
-    # succeeds, DAILY_FEED has been updated". That update is what triggers the
-    # downstream DAG below. We can also attach a few details to the update.
-    @task(outlets=[DAILY_FEED])
-    def publish_daily_feed(processed_files, ds, outlet_events):
-        processed_files = list(processed_files)
-        outlet_events[DAILY_FEED].extra = {"date": ds, "file_count": len(processed_files)}
-        print(f"Published {len(processed_files)} files for {ds}")
+        from databricks.sdk import WorkspaceClient
+
+        data = WasbHook(wasb_conn_id=WASB_CONN_ID).download(CONTAINER, blob_name).readall()
+
+        conn = Connection.get(DATABRICKS_CONN_ID)  # Databricks workspace URL + token
+        host = conn.host if conn.host.startswith("http") else f"https://{conn.host}"
+        workspace = WorkspaceClient(host=host, token=conn.password)
+
+        file_name = blob_name.split("/")[-1]
+        workspace.files.upload(f"{VOLUME_PATH}/{file_name}", io.BytesIO(data), overwrite=True)
+        print(f"Uploaded {file_name} ({len(data)} bytes) to {VOLUME_PATH}")
+        return file_name
+
+    # One SQL statement per file: (re)build bronze.<name> from the uploaded CSV.
+    # CREATE OR REPLACE means re-running never duplicates data.
+    def bronze_sql(file_name):
+        table = file_name.removesuffix(".csv")
+        return f"""
+            CREATE OR REPLACE TABLE bns_poc.bronze.{table} AS
+            SELECT *, current_timestamp() AS _loaded_at
+            FROM read_files('{VOLUME_PATH}/{file_name}', format => 'csv', header => true)
+        """
 
     files = list_csv_files()
+    uploaded = upload_to_volume.expand(blob_name=files)
+
+    load_bronze_table = DatabricksSqlOperator.partial(
+        task_id="load_bronze_table",
+        databricks_conn_id=DATABRICKS_CONN_ID,
+        http_path=SQL_WAREHOUSE_HTTP_PATH,
+    ).expand(sql=uploaded.map(bronze_sql))
+
+    # Remove the control file so the next run waits for a NEW drop.
+    # outlets=[BNS_BRONZE]: when this succeeds, Airflow marks bronze as updated,
+    # which kicks off databricks_tour.
+    consume_control_file = WasbDeleteBlobOperator(
+        task_id="consume_control_file",
+        wasb_conn_id=WASB_CONN_ID,
+        container_name=CONTAINER,
+        blob_name=CONTROL_FILE,
+        outlets=[BNS_BRONZE],
+    )
+
     wait_for_control_file >> files
-    publish_daily_feed(process_file.expand(blob_name=files))
+    load_bronze_table >> consume_control_file
 
 
 blob_control_file_tour()
-
-
-# --------------------------------------------------------------------------- #
-# FEATURE (Asset scheduling): this DAG has no time schedule. It runs
-# automatically every time blob_control_file_tour updates DAILY_FEED.
-# Nobody has to guess "what time will the upstream data be ready?"
-# --------------------------------------------------------------------------- #
-@dag(
-    schedule=[DAILY_FEED],
-    start_date=datetime(2026, 12, 1),
-    tags=["demo", "getting-started", "azure"],
-)
-def daily_feed_consumer():
-
-    @task
-    def build_report(triggering_asset_events):
-        # Airflow passes in the Asset update(s) that triggered this run,
-        # including the details the upstream task attached.
-        for asset, events in triggering_asset_events.items():
-            for event in events:
-                print(f"{asset.name} was updated: {event.extra}")
-
-    build_report()
-
-
-daily_feed_consumer()
