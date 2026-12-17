@@ -41,3 +41,31 @@ cd dags && blueprint lint
 ```bash
 astro dev pytest
 ```
+
+## Demo: blob control file ➜ Databricks
+
+`blob_control_file_tour` waits for `landing/bns_feed/bns_feed.ctl`, loads every CSV in `landing/bns_feed/` into `bns_poc.bronze.<file name>`, then triggers `databricks_tour` (bronze ➜ silver ➜ gold notebooks on serverless Spark).
+
+### One-time setup (Databricks Free Edition)
+
+1. **SQL Editor**: run `include/databricks/setup.sql` (creates catalog `bns_poc`, schemas, and the Volume).
+2. **SQL Warehouses > Serverless Starter Warehouse > Connection details**: copy the HTTP path into `SQL_WAREHOUSE_HTTP_PATH` in both DAGs.
+3. **Workspace > your user folder**: create a folder `bns_poc`, then **Import** both files from `include/databricks/notebooks/`. Set `NOTEBOOK_DIR` in `databricks_tour.py`.
+4. **Settings > Developer > Access tokens**: create a token.
+5. **Airflow connection** `databricks_default`: type Databricks, host = your workspace URL, password = the token.
+
+### Run it
+
+```bash
+astro dev restart        # picks up databricks-sdk
+# unpause both DAGs, trigger blob_control_file_tour, then drop the files (control file LAST):
+az storage blob upload-batch -d landing/bns_feed -s include/sample_feed --pattern "*.csv" --account-name <acct> --overwrite
+az storage blob upload -c landing -n bns_feed/bns_feed.ctl -f include/sample_feed/bns_feed.ctl --account-name <acct> --overwrite
+```
+
+### Failure + recovery demo
+
+With the `demo_failures` param on (default), two `databricks_tour` tasks fail once and recover on retry:
+
+- `silver_to_gold` (durable execution) crashes right after submitting. The retry reconnects to the same Databricks run (log: `Reconnecting to existing job`). **Job runs** in Databricks shows only one run.
+- `refresh_table_stats` (task state store) crashes after 2 tables. The retry resumes at table 3.
