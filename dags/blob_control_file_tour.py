@@ -23,8 +23,8 @@ Trigger this DAG manually (no schedule). It waits for the control file, then loa
 Why upload to a Volume? Databricks Free Edition can't read your Azure storage
 directly, so Airflow copies the files into Databricks.
 
-FEATURE (Lineage): Astro Observe shows blob file -> Volume file -> bronze table,
-and databricks_tour continues it to silver and gold.
+FEATURE (Lineage): Astro Observe shows blob file -> bronze table, and
+databricks_tour continues it to silver and gold.
 """
 
 import re
@@ -53,16 +53,19 @@ BNS_BRONZE = Asset("bns_bronze")
 
 class BronzeLoadOperator(DatabricksSqlOperator):
     """FEATURE (Lineage): DatabricksSqlOperator reports the bronze table it writes
-    on its own, but reads read_files('/Volumes/...') as a table named "read_files".
-    We swap that for the Volume file, so each bronze table links to its source file.
+    on its own, but sees read_files(...) as a table named "read_files". We report
+    the original Azure blob as the input instead, so each bronze table links
+    straight to its source file (the Volume copy is just a staging step).
     """
 
     def get_openlineage_facets_on_complete(self, task_instance):
         lineage = super().get_openlineage_facets_on_complete(task_instance)
-        namespace = f"databricks://{self.get_db_hook().host}"
-        files = re.findall(r"read_files\(\s*'([^']+)'", self.sql)
-        lineage.inputs = [d for d in lineage.inputs if not d.name.endswith("read_files")]
-        lineage.inputs += [Dataset(namespace=namespace, name=f) for f in files]
+        account = WasbHook(wasb_conn_id=WASB_CONN_ID).get_conn().account_name
+        file_names = re.findall(r"read_files\(\s*'[^']*/([^'/]+)'", self.sql)
+        lineage.inputs = [
+            Dataset(namespace=f"abfss://{CONTAINER}@{account}.dfs.core.windows.net", name=f"{FOLDER}/{f}")
+            for f in file_names
+        ]
         return lineage
 
 
@@ -101,27 +104,18 @@ def blob_control_file_tour():
     # (There's no ready-made "blob -> Databricks Volume" operator, so this is a
     # small Python task using the Azure hook + the Databricks SDK.)
     @task(map_index_template="{{ blob_name }}")
-    def upload_to_volume(blob_name, ti):
+    def upload_to_volume(blob_name):
         import io
 
         from databricks.sdk import WorkspaceClient
 
-        wasb = WasbHook(wasb_conn_id=WASB_CONN_ID)
-        data = wasb.download(CONTAINER, blob_name).readall()
+        data = WasbHook(wasb_conn_id=WASB_CONN_ID).download(CONTAINER, blob_name).readall()
 
         conn = Connection.get(DATABRICKS_CONN_ID)  # Databricks workspace URL + token
         host = conn.host if conn.host.startswith("http") else f"https://{conn.host}"
         workspace = WorkspaceClient(host=host, token=conn.password)
 
         file_name = blob_name.split("/")[-1]
-
-        # FEATURE (Lineage): a Python task doesn't report what it read or wrote, so
-        # we declare it. The file is only known at run time, so we set it here.
-        account = wasb.get_conn().account_name
-        ti.task.inlets = [Dataset(namespace=f"abfss://{CONTAINER}@{account}.dfs.core.windows.net", name=blob_name)]
-        workspace_host = host.split("://")[1].rstrip("/")  # same format the Databricks operators use
-        ti.task.outlets = [Dataset(namespace=f"databricks://{workspace_host}", name=f"{VOLUME_PATH}/{file_name}")]
-
         workspace.files.upload(f"{VOLUME_PATH}/{file_name}", io.BytesIO(data), overwrite=True)
         print(f"Uploaded {file_name} ({len(data)} bytes) to {VOLUME_PATH}")
         return file_name

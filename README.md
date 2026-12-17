@@ -65,7 +65,7 @@ az storage blob upload -c landing -n bns_feed/bns_feed.ctl -f include/sample_fee
 
 ### Lineage in Astro Observe
 
-**Observe > Assets > Open Lineage** shows one graph across both DAGs: Azure blob file ➜ Volume file ➜ `bronze.*` ➜ `silver.*` ➜ `gold.province_summary`.
+**Observe > Assets > Open Lineage** shows one graph across both DAGs: Azure blob file ➜ `bronze.*` ➜ `silver.*` ➜ `gold.province_summary`.
 
 ### Failure + recovery demo
 
