@@ -14,12 +14,16 @@ from airflow.sdk import dag, task
     tags=["demo", "deploy-test"],
 )
 def hello_world():
-
     @task
     def say_hello():
         print("Hello, World from Astro!")
 
-    say_hello()
+    @task
+    def confirm_deploy(**context):
+        # Marker to confirm the 2026-12-17 deploy test reached the deployment.
+        print(f"Deploy test v2 (2026-12-17) ran for run_id={context['run_id']}")
+
+    say_hello() >> confirm_deploy()
 
 
 hello_world()
