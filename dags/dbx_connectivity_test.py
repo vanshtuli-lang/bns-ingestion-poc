@@ -22,8 +22,8 @@ DATABRICKS_CONN_ID = "astro_to_dbx"
     catchup=False,
     params={
         "http_path": Param(
-            "",
-            type="string",
+            None,
+            type=["null", "string"],  # "null" makes the field optional in the trigger form
             description="Optional SQL warehouse HTTP path (e.g. /sql/1.0/warehouses/<id>). "
             "Leave empty to use the connection's extras.",
         ),
