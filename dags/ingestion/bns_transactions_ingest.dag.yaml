@@ -1,17 +1,16 @@
 dag_id: bns_transactions_ingest
-description: Daily card transactions file -> Databricks bronze
+description: Card transactions files (CSV) -> Databricks bronze, triggered by a control file
 schedule: "@daily"
 tags: [transactions]
 
+# Drop the .csv files into landing/transactions/, then transactions.ctl LAST.
 steps:
   transactions:
     blueprint: blob_to_databricks
-    storage_account: bnspocstorage
     container: landing
     wasb_conn_id: azure_blob_default
-    source_folder: "transactions/{{ context.ds }}"
-    file_pattern: "transactions_*.csv"
+    source_folder: transactions
+    control_file: transactions.ctl
     file_format: CSV
     databricks_conn_id: databricks_default
-    http_path: /sql/1.0/warehouses/REPLACE_ME
-    target_table: bns_poc.bronze.transactions
+    target_table: bns_poc.bronze.transactions_csv

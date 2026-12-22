@@ -38,8 +38,7 @@ from airflow.sdk import Asset, Connection, dag, task
 from openlineage.client.event_v2 import Dataset
 
 WASB_CONN_ID = "azure_blob_default"  # Credentials live in Airflow Connections, not in code.
-DATABRICKS_CONN_ID = "databricks_default"
-SQL_WAREHOUSE_HTTP_PATH = "/sql/1.0/warehouses/13c248d9d4162df1"  # Databricks > SQL Warehouses > Connection details
+DATABRICKS_CONN_ID = "databricks_default"  # SQL warehouse HTTP Path is set on this connection
 
 CONTAINER = "landing"
 FOLDER = "bns_feed"
@@ -135,8 +134,7 @@ def blob_control_file_tour():
 
     load_bronze_table = BronzeLoadOperator.partial(
         task_id="load_bronze_table",
-        databricks_conn_id=DATABRICKS_CONN_ID,
-        http_path=SQL_WAREHOUSE_HTTP_PATH,
+        databricks_conn_id=DATABRICKS_CONN_ID,  # http_path from the connection
     ).expand(sql=uploaded.map(bronze_sql))
 
     # Remove the control file so the next run waits for a NEW drop.
