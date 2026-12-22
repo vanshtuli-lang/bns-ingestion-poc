@@ -1,18 +1,16 @@
 dag_id: bns_customers_ingest
-description: Customer master extract (JSON) -> Databricks bronze, source cleaned up after load
+description: Customer master extract (JSON) -> Databricks bronze, triggered by a control file
 schedule: "@daily"
 tags: [customers]
 
+# Drop the .json files into landing/customers/, then customers.ctl LAST.
 steps:
   customers:
     blueprint: blob_to_databricks
-    storage_account: bnspocstorage
     container: landing
     wasb_conn_id: azure_blob_default
-    source_folder: "customers/{{ context.ds }}"
-    file_pattern: "customers_*.json"
+    source_folder: customers
+    control_file: customers.ctl
     file_format: JSON
     databricks_conn_id: databricks_default
-    http_path: /sql/1.0/warehouses/REPLACE_ME
-    target_table: bns_poc.bronze.customers
-    delete_source_after_load: true
+    target_table: bns_poc.bronze.customers_json

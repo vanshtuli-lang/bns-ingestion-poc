@@ -16,17 +16,13 @@ Notebook code lives in include/databricks/notebooks/.
 """
 
 from datetime import datetime, timedelta
-
 from airflow.providers.databricks.hooks.databricks_sql import DatabricksSqlHook
 from airflow.providers.databricks.operators.databricks import DatabricksSubmitRunOperator
 from airflow.sdk import Asset, Param, dag, task
 
-DATABRICKS_CONN_ID = "databricks_default"
-SQL_WAREHOUSE_HTTP_PATH = "/sql/1.0/warehouses/13c248d9d4162df1"
+DATABRICKS_CONN_ID = "databricks_default"  # SQL warehouse HTTP Path is set on this connection
 NOTEBOOK_DIR = "/Workspace/Users/vanshtuli17@gmail.com"  # where you imported the notebooks
-
 BNS_BRONZE = Asset("bns_bronze")  # same name as in blob_control_file_tour = same Asset
-
 
 class DatabricksNotebookLineageOperator(DatabricksSubmitRunOperator):
     """FEATURE (Lineage): tell Observe which tables a notebook reads and writes.
@@ -44,9 +40,7 @@ class DatabricksNotebookLineageOperator(DatabricksSubmitRunOperator):
 
     def get_openlineage_facets_on_start(self):
         from openlineage.client.event_v2 import Dataset
-
         from airflow.providers.openlineage.extractors import OperatorLineage
-
         namespace = f"databricks://{self._hook.host}"  # same format the SQL operator emits
         return OperatorLineage(
             inputs=[Dataset(namespace=namespace, name=f"bns_poc.{t}") for t in self.lineage_inputs],
@@ -139,7 +133,7 @@ def databricks_tour():
         done = state.get("done", default=[])
         print(f"Already done on an earlier try: {done}")
 
-        hook = DatabricksSqlHook(databricks_conn_id=DATABRICKS_CONN_ID, http_path=SQL_WAREHOUSE_HTTP_PATH)
+        hook = DatabricksSqlHook(databricks_conn_id=DATABRICKS_CONN_ID)  # http_path from the connection
         for table in tables:
             if table in done:
                 continue
