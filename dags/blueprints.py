@@ -52,6 +52,11 @@ class BnsDagArgs(BlueprintDagArgs[BnsDagArgsConfig], default=True):
 # Step template: Azure Blob (control file) -> Databricks Volume -> Delta table
 # --------------------------------------------------------------------------- #
 FILE_EXTENSIONS = {"CSV": ".csv", "JSON": ".json", "PARQUET": ".parquet"}
+
+# Label each mapped upload task with its file name. Built from pieces on purpose:
+# Blueprint renders this file's source through Jinja (the blueprint_step_code field),
+# so a literal double-brace expression anywhere in this file fails every task.
+MAP_INDEX_BY_FILE = "{" "{ blob_name }" "}"
 READ_FILES_OPTIONS = {
     "CSV": "format => 'csv', header => true",
     "JSON": "format => 'json'",  # JSON Lines: one record per line
@@ -151,7 +156,7 @@ class BlobToDatabricks(Blueprint[BlobToDatabricksConfig]):
                         workspace.files.delete(entry.path)
                 print(f"Cleared {len(entries)} entries from {staging}")
 
-            @task(map_index_template="{{ blob_name }}")
+            @task(map_index_template=MAP_INDEX_BY_FILE)
             def upload_to_volume(blob_name):
                 import io
 
